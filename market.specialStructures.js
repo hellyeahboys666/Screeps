@@ -475,6 +475,9 @@ function maintain(spawn)
     var minDeficit = getConfiguredNumber(spawn,
         'specialStructureMinOrderDeficit', RESOURCE_POWER, DEFAULT_ORDER_DEFICIT);
     var exposure = getOpenBuyExposure();
+    // Credits already paid this tick by deals: they count against the credit floor,
+    // but not against the open-order exposure limit.
+    var dealSpend = 0;
     var terminalFree = room.terminal.store.getFreeCapacity();
     var openRoomBuyAmount = getOpenRoomBuyAmount(room.name);
     var terminalFreeForNewBuys = Math.max(0, terminalFree - openRoomBuyAmount);
@@ -549,7 +552,7 @@ function maintain(spawn)
                     energyCost = Game.market.calcTransactionCost(amount, room.name, order.roomName);
                 }
                 let cost = amount * order.price;
-                if (Game.market.credits < creditFloor + exposure + cost)
+                if (Game.market.credits < creditFloor + exposure + dealSpend + cost)
                 {
                     resourceStatus.dealStop = 'credit reserve';
                     break;
@@ -563,7 +566,7 @@ function maintain(spawn)
                 deals++;
                 bought += amount;
                 energySpent += energyCost;
-                exposure += cost;
+                dealSpend += cost;
                 marketExposure.addPending(cost);
             }
             if (deals > 0)
@@ -597,7 +600,7 @@ function maintain(spawn)
             let extra = Math.max(0, price - activeOrder.price) * activeAmount;
             resourceStatus.price = price;
             resourceStatus.action = extra > 0
-                    && (Game.market.credits < creditFloor + exposure + extra * 1.05 || exposure + extra > maxExposure)
+                    && (Game.market.credits < creditFloor + exposure + dealSpend + extra * 1.05 || exposure + extra > maxExposure)
                 ? 'reprice would breach credit reserve'
                 : Game.market.changeOrderPrice(activeOrder.id, price);
             if (resourceStatus.action == OK)
@@ -644,7 +647,7 @@ function maintain(spawn)
         }
         let orderCost = amount * price;
         let fee = orderCost * 0.05;
-        if (Game.market.credits < creditFloor + exposure + orderCost + fee)
+        if (Game.market.credits < creditFloor + exposure + dealSpend + orderCost + fee)
         {
             resourceStatus.reason = 'credit reserve';
             continue;

@@ -100,6 +100,18 @@ test('bids just above the best competing buyer for the rest', () => {
     assert.strictEqual(calls.orders[0].totalAmount, 10000 - 1347);
 });
 
+test('paid deals do not count toward the open-order exposure limit', () => {
+    // 15M open-order limit: ~24.4M of deals are already paid, and the 1000-unit bid
+    // for the rest (~2.6M) still fits the limit.
+    const big = [{id: 's9', resourceType: 'power', price: 2714, remainingAmount: 9000, roomName: 'E5S5'}];
+    const memory = Object.assign({}, LIVE_MEMORY, {specialStructureMaxOpenExposure: {power: 15e6}});
+    const {market, spawn, calls} = setup({sells: big, buys: BUYS, history: HISTORY, memory});
+    const status = market.maintain(spawn);
+    assert.strictEqual(status.resources.power.dealt, 9000);
+    assert.strictEqual(calls.orders.length, 1, JSON.stringify(status.resources.power));
+    assert.strictEqual(calls.orders[0].totalAmount, 1000);
+});
+
 test('rechecks soon while the stockpile is still filling', () => {
     const {market, spawn} = setup({sells: SELLS, buys: BUYS, history: HISTORY, memory: LIVE_MEMORY});
     market.maintain(spawn);
