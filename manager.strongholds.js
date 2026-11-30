@@ -20,6 +20,8 @@
 //   {enabled: true, maxLevel: 3, lootContainers: true, maxSquads: 2}
 // Status: Memory.strongholds[roomName] (verdict, reason, level, squad, loot...).
 
+var roomIntel = require('room.intel');
+
 var DEFAULTS = {enabled: true, maxLevel: 3, lootContainers: true, maxSquads: 2};
 var SQUAD_PREFIX = 'sh_';
 var SCAN_INTERVAL = 100;          // one sector room per 100 ticks (9 rooms: ~900-tick cycle)
@@ -31,6 +33,10 @@ var LAUNCH_LEAD_TICKS = 300;      // spawn + boost + walk before invulnerability
 var MIN_REMAINING_TICKS = 2500;   // do not start on one about to collapse
 var MAX_BREAK_TICKS = 1000;       // core rampart + core must fall within one quad's life
 var MAX_LOOTERS = 2;
+// A looter trip crosses several rooms; below this much withdrawable loot it costs more
+// than it brings (E5S14 kept drawing looters for 5 resources in a ruin).
+var MIN_LOOT = 1000;
+var LOOTER_CAPACITY = 1250;     // createLooter at full size: 25 CARRY
 var TOWERS_BY_LEVEL = [0, 1, 2, 3, 4, 6];
 var RAMPART_HITS_BY_LEVEL = [0, 100000, 200000, 500000, 1000000, 2000000];
 var CORE_HITS = 100000;
@@ -441,6 +447,7 @@ function chooseObservation(state, records, scan)
 function run()
 {
     if (typeof Game == 'undefined' || !Game.rooms) return;
+    roomIntel.scan();
     var cfg = config();
     Memory.strongholds = Memory.strongholds || {};
     var records = Memory.strongholds;
@@ -507,7 +514,15 @@ function run()
     }
 }
 
-// Looters go out once the core is dead and some loot can be withdrawn.
+function openLootAmount(record)
+{
+    var total = 0;
+    for (var l of record.loot || []) if (l.open) total += l.amount || 0;
+    return total;
+}
+
+// Looters go out once the core is dead and at least MIN_LOOT can be withdrawn; one
+// looter per LOOTER_CAPACITY of it, MAX_LOOTERS at most.
 function getLooterRequest(spawn)
 {
     var records = Memory.strongholds;
@@ -515,7 +530,8 @@ function getLooterRequest(spawn)
     for (var roomName in records)
     {
         var record = records[roomName];
-        if (!record.coreDead || !(record.loot || []).some(function(l) { return l.open; })) continue;
+        var open = openLootAmount(record);
+        if (!record.coreDead || open < MIN_LOOT) continue;
         var home = record.home || nearestStorageRoom(roomName);
         if (home != spawn.room.name) continue;
         var looters = 0;
@@ -524,7 +540,7 @@ function getLooterRequest(spawn)
             var mem = Game.creeps[name].memory;
             if (mem && mem.role == 'looter' && mem.target == roomName) looters++;
         }
-        if (looters < MAX_LOOTERS) return {targetRoom: roomName, home: home, distance: roomDistance(home, roomName)};
+        if (looters < Math.min(MAX_LOOTERS, Math.ceil(open / LOOTER_CAPACITY))) return {targetRoom: roomName, home: home, distance: roomDistance(home, roomName)};
     }
     return undefined;
 }

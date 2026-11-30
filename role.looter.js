@@ -2,8 +2,13 @@
 // Carries a dead stronghold's loot home: the core's ruin, its containers once their
 // ramparts are gone, and tombstones. Memory: {role: 'looter', home, target}.
 // Source Keepers share stronghold rooms, so paths keep 4 tiles away from them.
+// Trips between rooms follow a room route that skips rooms other players own
+// (room.intel): a looter once walked through a neighbour's 6-tower RCL8 room.
+
+var roomIntel = require('room.intel');
 
 var KEEPER_RANGE = 4;
+var ROUTE_TTL = 300;
 
 function keeperCostCallback(roomName, matrix)
 {
@@ -26,6 +31,51 @@ function keeperCostCallback(roomName, matrix)
 function travel(creep, pos, range)
 {
     return creep.moveTo(pos, {range: range, reusePath: 10, maxOps: 4000, costCallback: keeperCostCallback});
+}
+
+function isHighway(roomName)
+{
+    var m = /^[WE](\d+)[NS](\d+)$/.exec(roomName);
+    return !!m && (Number(m[1]) % 10 == 0 || Number(m[2]) % 10 == 0);
+}
+
+// Room list from here to `dest`, skipping foreign-owned rooms (dest itself allowed).
+// Cached in memory; replanned when the creep leaves the route or it gets old.
+function routeTo(creep, dest)
+{
+    var here = creep.room.name;
+    var cached = creep.memory._route;
+    if (cached && cached.dest == dest && Game.time - cached.t < ROUTE_TTL)
+    {
+        var i = cached.rooms.indexOf(here);
+        if (i >= 0) return cached.rooms.slice(i + 1);
+    }
+    var route = Game.map.findRoute(here, dest, {routeCallback: function(roomName) {
+        if (roomName != dest && roomIntel.isForeignOwned(roomName)) return Infinity;
+        return isHighway(roomName) ? 1 : 1.5;
+    }});
+    if (!Array.isArray(route))
+    {
+        delete creep.memory._route;
+        return null;
+    }
+    var rooms = [here].concat(route.map(function(step) { return step.room; }));
+    creep.memory._route = {dest: dest, t: Game.time, rooms: rooms};
+    return rooms.slice(1);
+}
+
+// Walk room by room along the safe route, each leg kept to two rooms.
+function travelToRoom(creep, dest)
+{
+    var rest = routeTo(creep, dest);
+    if (!rest || rest.length == 0)
+    {
+        travel(creep, new RoomPosition(25, 25, dest), 20);
+        return;
+    }
+    var result = creep.moveTo(new RoomPosition(25, 25, rest[0]), {range: 23, reusePath: 10, maxRooms: 2,
+        maxOps: 4000, costCallback: keeperCostCallback});
+    if (result == ERR_NO_PATH) travel(creep, new RoomPosition(25, 25, dest), 20);
 }
 
 function storeTotal(store)
@@ -59,7 +109,7 @@ function deliver(creep)
     var home = Game.rooms[creep.memory.home];
     if (creep.room.name != creep.memory.home || !home)
     {
-        travel(creep, new RoomPosition(25, 25, creep.memory.home), 20);
+        travelToRoom(creep, creep.memory.home);
         return;
     }
     var sink = home.terminal && home.terminal.store.getFreeCapacity() > 0 ? home.terminal : home.storage;
@@ -83,7 +133,7 @@ function retire(creep)
         ? creep.pos.findClosestByRange(FIND_MY_SPAWNS) : undefined;
     if (!spawn)
     {
-        travel(creep, new RoomPosition(25, 25, creep.memory.home), 20);
+        travelToRoom(creep, creep.memory.home);
         return;
     }
     if (spawn.recycleCreep(creep) == ERR_NOT_IN_RANGE) travel(creep, spawn.pos, 1);
@@ -93,6 +143,7 @@ module.exports = {
     run: function(creep)
     {
         if (creep.spawning) return;
+        roomIntel.record(creep.room);
         var carried = storeTotal(creep.store);
         // Leave with enough life to walk home (about 60 ticks per room, plus margin).
         var returnTicks = creep.memory.returnTicks || 200;
@@ -116,7 +167,7 @@ module.exports = {
         if (creep.memory.done) { retire(creep); return; }
         if (creep.room.name != creep.memory.target)
         {
-            travel(creep, new RoomPosition(25, 25, creep.memory.target), 20);
+            travelToRoom(creep, creep.memory.target);
             return;
         }
         var loot = findLoot(creep);

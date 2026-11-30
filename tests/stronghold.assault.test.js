@@ -9,6 +9,16 @@ const vm = require('vm');
 const root = path.resolve(__dirname, '..');
 const managerSource = fs.readFileSync(path.join(root, 'manager.strongholds.js'), 'utf8');
 const looterSource = fs.readFileSync(path.join(root, 'role.looter.js'), 'utf8');
+const intelSource = fs.readFileSync(path.join(root, 'room.intel.js'), 'utf8');
+// require('room.intel') inside a sandbox: the real module, sharing that sandbox's Game and Memory.
+function intelRequire(sandbox) {
+    return name => {
+        if (name !== 'room.intel') throw new Error('unexpected require: ' + name);
+        const box = {module: {exports: {}}, get Game() { return sandbox.Game; }, get Memory() { return sandbox.Memory; }};
+        vm.runInNewContext(intelSource, box, {filename: 'room.intel.js'});
+        return box.module.exports;
+    };
+}
 let passed = 0;
 function test(name, fn) { fn(); passed++; console.log('ok ' + name); }
 
@@ -20,7 +30,7 @@ const C = {
     STRUCTURE_CONTAINER: 'container', STRUCTURE_OBSERVER: 'observer', STRUCTURE_LAB: 'lab',
     EFFECT_INVULNERABILITY: 1001, EFFECT_COLLAPSE_TIMER: 1002,
     ATTACK: 'attack', RANGED_ATTACK: 'ranged_attack', WORK: 'work', CARRY: 'carry', MOVE: 'move', HEAL: 'heal',
-    OK: 0, ERR_NOT_IN_RANGE: -9,
+    OK: 0, ERR_NOT_IN_RANGE: -9, ERR_NO_PATH: -2,
     BOOSTS: {attack: {UH2O: {attack: 2}, XUH2O: {attack: 4}}, ranged_attack: {KHO2: {rangedAttack: 2}},
         work: {XLH2O: {repair: 2}}}
 };
@@ -63,6 +73,7 @@ function load(rooms, time = 1000) {
     for (const r of rooms) game.rooms[r.name] = r;
     const sandbox = Object.assign({module: {exports: {}}, Game: game, Memory: memory, console}, C);
     sandbox.exports = sandbox.module.exports;
+    sandbox.require = intelRequire(sandbox);
     vm.runInNewContext(managerSource, sandbox, {filename: 'manager.strongholds.js'});
     return {api: sandbox.module.exports, Game: game, Memory: memory};
 }
@@ -214,12 +225,65 @@ test('looters are requested from the home room only while open loot remains', ()
     assert.strictEqual(env.api.getLooterRequest(spawn), undefined, 'nothing reachable yet');
 });
 
+test('scraps do not draw looters, and small loot draws one', () => {
+    const env = load([home('E9S18')]);
+    // E5S14 as seen live: 5 in the ruin, 50 in a container under an intact rampart.
+    env.Memory.strongholds = {E5S14: {room: 'E5S14', coreDead: true, home: 'E9S18', seen: 1000,
+        loot: [{id: 'ruin', open: true, amount: 5}, {id: 'box', open: false, amount: 50}]}};
+    const spawn = {room: {name: 'E9S18'}};
+    assert.strictEqual(env.api.getLooterRequest(spawn), undefined, 'not worth a trip');
+    env.Memory.strongholds.E5S14.loot[0].amount = 1100;
+    assert.strictEqual(env.api.getLooterRequest(spawn).targetRoom, 'E5S14');
+    env.Game.creeps.a = {memory: {role: 'looter', target: 'E5S14'}};
+    assert.strictEqual(env.api.getLooterRequest(spawn), undefined, 'one looter carries 1100');
+});
+
+test('room intel keeps foreign-owned rooms and forgets them once seen unowned', () => {
+    const sandbox = {Game: {time: 40, rooms: {}}, Memory: {}};
+    const intel = intelRequire(sandbox)('room.intel');
+    sandbox.Game.rooms.E8S17 = {name: 'E8S17', controller: {my: false, level: 8, owner: {username: 'andrwmorph'}}};
+    sandbox.Game.rooms.E9S18 = {name: 'E9S18', controller: {my: true, level: 8, owner: {username: 'me'}}};
+    intel.scan();
+    assert.deepStrictEqual(Object.keys(sandbox.Memory.roomIntel), ['E8S17']);
+    delete sandbox.Game.rooms.E8S17;
+    assert.strictEqual(intel.isForeignOwned('E8S17'), true, 'remembered without vision');
+    assert.strictEqual(intel.isForeignOwned('E9S18'), false);
+    intel.record({name: 'E8S17', controller: {my: false}});
+    assert.strictEqual(intel.isForeignOwned('E8S17'), false, 'unclaimed now');
+    sandbox.Memory.roomIntel.E1S1 = {owner: 'x', seen: 0};
+    sandbox.Game.time = 40 + intel.FORGET_TICKS + 20; intel.scan();
+    assert.strictEqual(sandbox.Memory.roomIntel.E1S1, undefined, 'stale entries are dropped');
+});
+
 // --- role.looter ------------------------------------------------------------------
+// Game.map.findRoute stand-in: Dijkstra over E/S room coordinates, 4 neighbours.
+function gridRoute(from, to, opts) {
+    const xy = n => { const m = /^E(\d+)S(\d+)$/.exec(n); return [Number(m[1]), Number(m[2])]; };
+    const name = (x, y) => `E${x}S${y}`;
+    const dist = {[from]: 0}, prev = {}, open = [from], seen = new Set();
+    while (open.length) {
+        open.sort((a, b) => dist[a] - dist[b]);
+        const cur = open.shift();
+        if (seen.has(cur)) continue; seen.add(cur);
+        if (cur === to) break;
+        const [x, y] = xy(cur);
+        for (const [nx, ny] of [[x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]]) {
+            if (nx < 1 || ny < 1 || nx > 19 || ny > 19) continue;
+            const n = name(nx, ny), cost = opts.routeCallback(n, cur);
+            if (cost === Infinity || seen.has(n)) continue;
+            if (dist[n] === undefined || dist[cur] + cost < dist[n]) { dist[n] = dist[cur] + cost; prev[n] = cur; open.push(n); }
+        }
+    }
+    if (dist[to] === undefined) return -2;
+    const rooms = []; for (let r = to; r !== from; r = prev[r]) rooms.unshift(r);
+    return rooms.map(room => ({exit: 1, room}));
+}
 function loadLooter(rooms) {
-    const game = {time: 1, rooms: {}, getObjectById: () => null};
+    const game = {time: 1, rooms: {}, getObjectById: () => null, map: {findRoute: gridRoute}};
     for (const r of rooms) game.rooms[r.name] = r;
     function RoomPosition(x, y, roomName) { this.x = x; this.y = y; this.roomName = roomName; }
     const sandbox = Object.assign({module: {exports: {}}, Game: game, RoomPosition, Memory: {}}, C);
+    sandbox.require = intelRequire(sandbox);
     vm.runInNewContext(looterSource, sandbox, {filename: 'role.looter.js'});
     return sandbox.module.exports;
 }
@@ -258,6 +322,43 @@ test('a full looter goes home and unloads into the terminal', () => {
     looter.run(creep);
     assert.strictEqual(creep.memory.returning, true);
     assert.deepStrictEqual(creep.calls[0], ['transfer', 'term', 'wire']);
+});
+
+test('a looter routes around rooms other players own', () => {
+    const homeRoom = makeRoom('E9S18', []);
+    // Every first step out of E9S18 toward E5S14 is someone else's room except E9S19/E10S18.
+    const intel = {owner: 'andrwmorph', level: 8, seen: 1};
+    const memory = {roomIntel: {E8S17: intel, E8S18: intel, E9S17: intel}};
+    const game = {time: 1, rooms: {E9S18: homeRoom}, getObjectById: () => null, map: {findRoute: gridRoute}};
+    function RoomPosition(x, y, roomName) { this.x = x; this.y = y; this.roomName = roomName; }
+    const sandbox = Object.assign({module: {exports: {}}, Game: game, RoomPosition, Memory: memory}, C);
+    sandbox.require = intelRequire(sandbox);
+    vm.runInNewContext(looterSource, sandbox, {filename: 'role.looter.js'});
+    const creep = looterCreep(homeRoom, {}, {memory: {role: 'looter', home: 'E9S18', target: 'E5S14', returnTicks: 300}});
+    sandbox.module.exports.run(creep);
+    const rooms = creep.memory._route.rooms;
+    for (const bad of ['E8S17', 'E8S18', 'E9S17']) assert(!rooms.includes(bad), bad + ' avoided: ' + rooms.join(','));
+    assert.strictEqual(rooms[0], 'E9S18');
+    assert.strictEqual(rooms[rooms.length - 1], 'E5S14');
+    assert.deepStrictEqual(creep.calls[0], ['move', rooms[1]], 'walks to the next room on the route');
+    // Next tick from the next room: the cached route is reused, not replanned.
+    const t = creep.memory._route.t;
+    game.time = 2; creep.room = makeRoom(rooms[1], []); creep.calls.length = 0;
+    sandbox.module.exports.run(creep);
+    assert.strictEqual(creep.memory._route.t, t);
+    assert.deepStrictEqual(creep.calls[0], ['move', rooms[2]]);
+});
+
+test('a looter inside a foreign-owned room records it', () => {
+    const room = makeRoom('E8S17', [], {controller: {my: false, level: 8, owner: {username: 'andrwmorph'}}});
+    const game = {time: 7, rooms: {E8S17: room}, getObjectById: () => null, map: {findRoute: gridRoute}};
+    function RoomPosition(x, y, roomName) { this.x = x; this.y = y; this.roomName = roomName; }
+    const sandbox = Object.assign({module: {exports: {}}, Game: game, RoomPosition, Memory: {}}, C);
+    sandbox.require = intelRequire(sandbox);
+    vm.runInNewContext(looterSource, sandbox, {filename: 'role.looter.js'});
+    const creep = looterCreep(room, {}, {memory: {role: 'looter', home: 'E9S18', target: 'E5S14', returnTicks: 300}});
+    sandbox.module.exports.run(creep);
+    assert.strictEqual(sandbox.Memory.roomIntel.E8S17.owner, 'andrwmorph');
 });
 
 console.log('PASS: ' + passed + ' stronghold assault tests');
